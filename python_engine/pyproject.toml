@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arabic-image-font-engine"
+version = "0.1.0"
+description = "Build a shaped Arabic prototype font from labeled glyph images."
+requires-python = ">=3.10"
+dependencies = [
+  "fonttools>=4.55",
+  "brotli>=1.1",
+  "Pillow>=10.4",
+  "numpy>=2.0",
+  "opencv-python-headless>=4.10",
+  "shapely>=2.0",
+  "uharfbuzz>=0.43",
+  "fastapi>=0.115",
+  "uvicorn>=0.34",
+  "python-multipart>=0.0.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27"]
+
+[project.scripts]
+arabic-font = "arabic_font_engine.cli:main"
+arabic-font-api = "arabic_font_engine.api:run_server"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+arabic_font_engine = ["data/*.ttf", "data/*OFL.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
