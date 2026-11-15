@@ -19,6 +19,7 @@ build/
 .pytest_cache/
 .lovable/
 *.tsbuildinfo
+python_engine/.mxfont-data/
 
 # Editor directories and files
 .vscode/*

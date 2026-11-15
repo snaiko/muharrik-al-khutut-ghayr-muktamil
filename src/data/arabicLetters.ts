@@ -1,6 +1,6 @@
 // Arabic basic alphabet with Unicode Presentation Forms-B mapping.
-// For each letter the user uploads ONE image (isolated form). The system then
-// auto-generates the 3 connected forms by adding connector tails.
+// The standard grid keeps one base image per letter. The Python contextual
+// workflow separately collects every distinct positional form from the user.
 //
 // Reference: Unicode block "Arabic Presentation Forms-B" (U+FE70..U+FEFF).
 // Each connecting letter has 4 forms: isolated / final / initial / medial.
@@ -22,6 +22,16 @@ export interface ArabicLetter {
     initial?: number;
     medial?: number;
   };
+}
+
+export type ArabicFormName = 'isol' | 'init' | 'medi' | 'fina';
+
+export interface ArabicFormUpload {
+  key: string;
+  base: number;
+  form: ArabicFormName;
+  label: string;
+  presentationCodepoint: number;
 }
 
 export const ARABIC_LETTERS: ArabicLetter[] = [
@@ -63,7 +73,7 @@ export const ARABIC_LETTER_MAP: Record<string, ArabicLetter> = Object.fromEntrie
   ARABIC_LETTERS.map(l => [l.char, l])
 );
 
-/** Glyph images required by the Python engine; related dotted forms are derived from these. */
+/** Legacy base-image workflow sources; dotted variants may be derived from these. */
 export const ARABIC_REQUIRED_IMAGE_CODEPOINTS = new Set([
   0x0621, 0x0627, 0x0628, 0x0629, 0x062C, 0x0630, 0x0632, 0x0634,
   0x0636, 0x0638, 0x063A,
@@ -76,3 +86,26 @@ export const ARABIC_AUTO_DERIVED_CODEPOINTS = new Set(
     .map(letter => letter.base)
     .filter(codepoint => !ARABIC_REQUIRED_IMAGE_CODEPOINTS.has(codepoint)),
 );
+
+const FORM_UPLOAD_DETAILS: Array<{ key: keyof ArabicLetter['forms']; form: ArabicFormName; label: string }> = [
+  { key: 'isolated', form: 'isol', label: 'منفصل' },
+  { key: 'initial', form: 'init', label: 'أولي' },
+  { key: 'medial', form: 'medi', label: 'وسطي' },
+  { key: 'final', form: 'fina', label: 'نهائي' },
+];
+
+export const ARABIC_CONTEXTUAL_FORM_UPLOADS: ArabicFormUpload[] = ARABIC_LETTERS.flatMap(letter => {
+  const seenPresentationForms = new Set<number>();
+  return FORM_UPLOAD_DETAILS.flatMap(({ key, form, label }) => {
+    const presentationCodepoint = letter.forms[key];
+    if (presentationCodepoint === undefined || seenPresentationForms.has(presentationCodepoint)) return [];
+    seenPresentationForms.add(presentationCodepoint);
+    return [{
+      key: `${letter.base.toString(16).toUpperCase().padStart(4, '0')}.${form}`,
+      base: letter.base,
+      form,
+      label,
+      presentationCodepoint,
+    }];
+  });
+});

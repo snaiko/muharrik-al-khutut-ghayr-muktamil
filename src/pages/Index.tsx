@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
@@ -6,10 +7,11 @@ import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import CharacterGrid from '@/components/CharacterGrid';
 import ArabicCharacterGrid from '@/components/ArabicCharacterGrid';
+import ArabicFormGrid from '@/components/ArabicFormGrid';
 import FontSettings from '@/components/FontSettings';
 import FontPreview from '@/components/FontPreview';
 import { FontGenerator, FontSettings as FontSettingsType, FontGenerationProgress, GlyphResult } from '@/utils/fontGenerator';
-import { ARABIC_LETTER_MAP, ARABIC_LETTERS, ARABIC_REQUIRED_IMAGE_CODEPOINTS } from '@/data/arabicLetters';
+import { ARABIC_CONTEXTUAL_FORM_UPLOADS, ARABIC_LETTER_MAP, ARABIC_LETTERS, ARABIC_REQUIRED_IMAGE_CODEPOINTS } from '@/data/arabicLetters';
 import { Type, Sparkles, Zap, Star, ArrowLeftRight, Languages } from 'lucide-react';
 import PixelTraceZero from '@/lib/PixelTraceZero.js';
 import SignatureGlyphUploader from '@/components/SignatureGlyphUploader';
@@ -20,15 +22,25 @@ import {
   PythonEngineUnavailableError,
   pythonResponseError,
   requestNotoReferenceFont,
+  requestPythonContextualFontBuild,
   requestPythonFontBuild,
 } from '@/utils/pythonFontEngine';
-import SkeletalArabicPreview from '@/components/SkeletalArabicPreview';
+import {
+  clearArabicFormDraft,
+  deleteArabicFormImage,
+  loadArabicFormDraft,
+  saveArabicFormImages,
+} from '@/utils/arabicFormDraft';
 
 const Index = () => {
   const { toast } = useToast();
   const [activeScript, setActiveScript] = useState<'latin' | 'arabic'>('latin');
   const [latinImages, setLatinImages] = useState<{ [key: string]: File }>({});
   const [arabicImages, setArabicImages] = useState<{ [key: string]: File }>({});
+  const [arabicFormImages, setArabicFormImages] = useState<Record<string, File>>({});
+  const [arabicFormDraftReady, setArabicFormDraftReady] = useState(false);
+  const [arabicFormDraftMessage, setArabicFormDraftMessage] = useState('جارٍ استعادة الأشكال المحفوظة محليًا…');
+  const [arabicInputMode, setArabicInputMode] = useState<'short' | 'contextual'>('short');
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressInfo, setProgressInfo] = useState<FontGenerationProgress | null>(null);
   const [lastFontBlob, setLastFontBlob] = useState<Blob | null>(null);
@@ -83,6 +95,32 @@ const Index = () => {
     checkPythonEngine();
   }, [checkPythonEngine]);
 
+  useEffect(() => {
+    let mounted = true;
+    void loadArabicFormDraft()
+      .then(images => {
+        if (!mounted) return;
+        setArabicFormImages(images);
+        const count = Object.keys(images).length;
+        setArabicFormDraftMessage(
+          count > 0
+            ? `استُعيد ${count} شكلًا من هذا المتصفح. تُحفظ التعديلات تلقائيًا محليًا.`
+            : 'تُحفظ الأشكال تلقائيًا في هذا المتصفح. لم يبدأ تدريب مشترك لهذه البيانات.',
+        );
+        setArabicFormDraftReady(true);
+      })
+      .catch(reason => {
+        if (!mounted) return;
+        const message = reason instanceof Error ? reason.message : 'تعذر استعادة المسودة المحلية.';
+        setArabicFormDraftMessage(`${message} لن تُستبدل البيانات المحفوظة تلقائيًا.`);
+        setArabicFormDraftReady(true);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const handleCharacterUpdate = (char: string, file: File | null) => {
     const newCharacterImages = { ...characterImages };
     if (file) {
@@ -116,13 +154,83 @@ const Index = () => {
     setGlyphResults([]);
   };
 
+  const handleArabicFormImageChange = async (key: string, file: File | null) => {
+    try {
+      setArabicFormDraftMessage('جارٍ حفظ الشكل محليًا…');
+      if (file) await saveArabicFormImages({ [key]: file });
+      else await deleteArabicFormImage(key);
+      setArabicFormDraftMessage('حُفظت التعديلات تلقائيًا في هذا المتصفح فقط.');
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'تعذر حفظ الشكل محليًا.';
+      setArabicFormDraftMessage(message);
+      toast({ title: 'لم يُحفظ الشكل', description: message, variant: 'destructive' });
+      return;
+    }
+
+    setArabicFormImages(previous => {
+      const next = { ...previous };
+      if (file) next[key] = file;
+      else delete next[key];
+      return next;
+    });
+    setLastFontBlob(null);
+    setLastOtfBlob(null);
+    setGenerator(null);
+    setGlyphResults([]);
+  };
+
+  const handleArabicFormBatchUpload = async (files: Record<string, File>) => {
+    if (Object.keys(files).length === 0) return;
+    try {
+      setArabicFormDraftMessage('جارٍ حفظ الأشكال المرفوعة…');
+      await saveArabicFormImages(files);
+      setArabicFormDraftMessage('حُفظت التعديلات تلقائيًا في هذا المتصفح فقط.');
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'تعذر حفظ الأشكال محليًا.';
+      setArabicFormDraftMessage(message);
+      toast({ title: 'لم تُحفظ الأشكال', description: message, variant: 'destructive' });
+      return;
+    }
+    setArabicFormImages(previous => ({ ...previous, ...files }));
+    setLastFontBlob(null);
+    setLastOtfBlob(null);
+    setGenerator(null);
+    setGlyphResults([]);
+  };
+
+  const handleClearArabicForms = async () => {
+    try {
+      await clearArabicFormDraft();
+      setArabicFormDraftMessage('مُسحت المسودة المحلية بناءً على طلبك.');
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'تعذر مسح الأشكال المحفوظة.';
+      setArabicFormDraftMessage(message);
+      toast({ title: 'تعذر مسح المسودة', description: message, variant: 'destructive' });
+      return;
+    }
+    setArabicFormImages({});
+    setLastFontBlob(null);
+    setLastOtfBlob(null);
+    setGenerator(null);
+    setGlyphResults([]);
+  };
+
+  const handleArabicInputModeChange = (mode: 'short' | 'contextual') => {
+    if (mode === arabicInputMode) return;
+    setArabicInputMode(mode);
+    setLastFontBlob(null);
+    setLastOtfBlob(null);
+    setGenerator(null);
+    setGlyphResults([]);
+  };
+
   const downloadBlob = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleGenerate = useCallback(async (options: { forcePython?: boolean; forceBrowser?: boolean } = {}) => {
@@ -131,7 +239,12 @@ const Index = () => {
       : options.forcePython
         ? 'python'
         : settings.tracingMode;
-    if (requestedMode !== 'noto' && Object.keys(characterImages).length === 0) {
+    if (
+      requestedMode !== 'noto' &&
+      (requestedMode === 'python'
+        ? Object.keys(arabicInputMode === 'contextual' ? arabicFormImages : arabicImages).length === 0
+        : Object.keys(characterImages).length === 0)
+    ) {
       toast({ title: "خطأ", description: "يرجى إضافة صور لبعض الأحرف أولاً", variant: "destructive" });
       return;
     }
@@ -162,25 +275,44 @@ const Index = () => {
       if (tracingMode === 'python') {
         try {
           if (activeScript !== 'arabic') throw new Error('محرك Python متاح للحروف العربية فقط');
-          const missingLetters = ARABIC_LETTERS.filter(letter => ARABIC_REQUIRED_IMAGE_CODEPOINTS.has(letter.base) && !characterImages[letter.char]);
-          if (missingLetters.length > 0) throw new Error(`أكمل صور الحروف العربية أولاً: ${missingLetters.map(letter => letter.char).join(' ')}`);
-
           await checkPythonFontEngine();
           setEngineOnline(true);
 
-          const files = ARABIC_LETTERS.filter(letter => characterImages[letter.char]).map(letter => {
-            const file = characterImages[letter.char];
-            if (!file) throw new Error(`صورة الحرف ${letter.char} غير موجودة`);
-            const extension = file.name.match(/\.[^.]+$/)?.[0] || '.png';
-            const unicodeName = letter.base.toString(16).toUpperCase().padStart(4, '0');
-            return [`${unicodeName}${extension}`, file] as [string, File];
-          });
           const form = new FormData();
-          for (const [filename, file] of files) form.append('glyphs', file, filename);
+          let contextualFormCount = 0;
+          if (arabicInputMode === 'contextual') {
+            const missingForms = ARABIC_CONTEXTUAL_FORM_UPLOADS.filter(item => !arabicFormImages[item.key]);
+            if (missingForms.length > 0) {
+              throw new Error(`أكمل صور الأشكال السياقية أولاً (${missingForms.length} متبقية)، مثل ${missingForms.slice(0, 8).map(item => item.key).join('، ')}`);
+            }
+            for (const item of ARABIC_CONTEXTUAL_FORM_UPLOADS) {
+              const file = arabicFormImages[item.key];
+              if (!file) throw new Error(`صورة الشكل ${item.key} غير موجودة`);
+              const extension = file.name.match(/\.[^.]+$/)?.[0] || '.png';
+              form.append('glyphs', file, `${item.key}${extension}`);
+            }
+            contextualFormCount = ARABIC_CONTEXTUAL_FORM_UPLOADS.length;
+          } else {
+            const missingLetters = ARABIC_LETTERS.filter(
+              letter => ARABIC_REQUIRED_IMAGE_CODEPOINTS.has(letter.base) && !arabicImages[letter.char],
+            );
+            if (missingLetters.length > 0) {
+              throw new Error(`أكمل صور الحروف المختصرة أولاً: ${missingLetters.map(letter => letter.char).join(' ')}`);
+            }
+            for (const letter of ARABIC_LETTERS) {
+              const file = arabicImages[letter.char];
+              if (!file) continue;
+              const extension = file.name.match(/\.[^.]+$/)?.[0] || '.png';
+              const unicodeName = letter.base.toString(16).toUpperCase().padStart(4, '0');
+              form.append('glyphs', file, `${unicodeName}${extension}`);
+            }
+          }
           form.append('font_name', settings.fontName || 'Arabic Image Font');
           form.append('threshold', String(Math.round((settings.threshold / 100) * 255)));
 
-          const response = await requestPythonFontBuild(form);
+          const response = arabicInputMode === 'contextual'
+            ? await requestPythonContextualFontBuild(form)
+            : await requestPythonFontBuild(form);
           if (!response.ok) {
             throw new Error(await pythonResponseError(response));
           }
@@ -190,7 +322,12 @@ const Index = () => {
           setLastOtfBlob(null);
           setGenerator(null);
           setGlyphResults(ARABIC_LETTERS.map(letter => ({ char: letter.char, status: 'success', source: 'trace' })));
-          toast({ title: 'اكتمل بناء الخط عبر Python', description: 'تم إنشاء TTF عربي مع أشكال اتصال OpenType.' });
+          toast({
+            title: 'اكتمل بناء الخط عبر Python',
+            description: arabicInputMode === 'contextual'
+              ? `تم بناء الخط من ${contextualFormCount} شكلًا رسمتها يدويًا.`
+              : 'مسار الاختصار: بُنيت الأشكال السياقية من صور الحروف الأساسية.',
+          });
           return;
         } catch (pythonError) {
           if (pythonError instanceof PythonEngineUnavailableError) setEngineOnline(false);
@@ -323,7 +460,7 @@ const Index = () => {
       setIsProcessing(false);
       setProgressInfo(null);
     }
-  }, [characterImages, settings, activeScript, signatureFile, editedPaths, toast, engineOnline]);
+  }, [arabicFormImages, arabicImages, arabicInputMode, characterImages, settings, activeScript, signatureFile, editedPaths, toast, engineOnline]);
 
   const handleSmartRun = useCallback(() => {
     void handleGenerate({ forcePython: true });
@@ -367,7 +504,13 @@ const Index = () => {
     try {
       const gen = generator ?? new FontGenerator();
       const svgBlob = await gen.generateSVGFile({ ...settings, script: (activeScript === 'arabic' ? 'arabic' : 'latin') as 'latin' | 'arabic' }, characterImages);
-      downloadBlob(svgBlob, `${settings.fontName}_characters.svg`);
+      const fontName = settings.fontName.trim().replace(/[<>:"/\\|?*]/g, '_') || 'ArabicFont';
+      const codepoints = Object.keys(characterImages)
+        .map(char => char.codePointAt(0)?.toString(16).toUpperCase())
+        .filter((codepoint): codepoint is string => Boolean(codepoint))
+        .sort()
+        .join('-');
+      downloadBlob(svgBlob, `${fontName}_glyphs-${codepoints}-${Date.now()}.svg`);
       toast({ title: "تم تحميل ملف SVG" });
     } catch {
       toast({ title: "خطأ", description: "حدث خطأ أثناء تحميل ملف SVG", variant: "destructive" });
@@ -444,12 +587,54 @@ const Index = () => {
               >
                 🇸🇦 عربي
               </Button>
+              <Button asChild variant="outline" className="gap-2">
+                <Link to="/vector-studio">مختبر الصيغة المتجهية</Link>
+              </Button>
             </div>
           </CardContent>
         </Card>
 
+        {activeScript === 'arabic' && settings.tracingMode === 'python' && (
+          <Card className="border-2 border-teal-200" dir="rtl">
+            <CardHeader>
+              <CardTitle className="text-lg">اختر طريقة إدخال الخط العربي</CardTitle>
+              <p className="text-sm text-gray-600">
+                ابدأ بمسار الاختصار إن أردت عينات أقل، أو اختر التجربة السياقية لرسم كل شكل اتصال على حدة.
+              </p>
+            </CardHeader>
+            <CardContent className="grid gap-3 sm:grid-cols-2">
+              <Button
+                type="button"
+                variant={arabicInputMode === 'short' ? 'default' : 'outline'}
+                className="h-auto min-h-20 flex-col items-start whitespace-normal p-4 text-right"
+                onClick={() => handleArabicInputModeChange('short')}
+              >
+                <span className="text-base font-bold">مسار الاختصار</span>
+                <span className="text-xs font-normal opacity-90">
+                  ارفع 21 شكلًا أساسيًا؛ يشتق المحرك عائلات النقاط وأشكال الاتصال تجريبيًا.
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant={arabicInputMode === 'contextual' ? 'default' : 'outline'}
+                className="h-auto min-h-20 flex-col items-start whitespace-normal p-4 text-right"
+                onClick={() => handleArabicInputModeChange('contextual')}
+              >
+                <span className="text-base font-bold">مسار الأشكال السياقية</span>
+                <span className="text-xs font-normal opacity-90">
+                  ارفع 105 أشكال مميزة رسمتها بنفسك؛ لا يركّب المحرك الوصلات نيابةً عنك.
+                </span>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+
         <SmartAssistant
-          arabicCount={ARABIC_LETTERS.filter(letter => arabicImages[letter.char]).length}
+          arabicCount={settings.tracingMode === 'python'
+            ? arabicInputMode === 'contextual'
+              ? ARABIC_CONTEXTUAL_FORM_UPLOADS.filter(form => arabicFormImages[form.key]).length
+              : ARABIC_LETTERS.filter(letter => ARABIC_REQUIRED_IMAGE_CODEPOINTS.has(letter.base) && arabicImages[letter.char]).length
+            : ARABIC_LETTERS.filter(letter => arabicImages[letter.char]).length}
           isArabic={activeScript === 'arabic'}
           isProcessing={isProcessing}
           engineOnline={engineOnline}
@@ -465,6 +650,15 @@ const Index = () => {
             editedPaths={editedPaths}
             onSaveEditedPath={handleSaveEditedPath}
           />
+        ) : settings.tracingMode === 'python' && arabicInputMode === 'contextual' ? (
+          <ArabicFormGrid
+            formImages={arabicFormImages}
+            onFormImageChange={handleArabicFormImageChange}
+            onBatchUpload={handleArabicFormBatchUpload}
+            onClear={handleClearArabicForms}
+            draftReady={arabicFormDraftReady}
+            draftMessage={arabicFormDraftMessage}
+          />
         ) : (
           <ArabicCharacterGrid
             onCharacterUpdate={handleCharacterUpdate}
@@ -476,8 +670,6 @@ const Index = () => {
             onSaveEditedPath={handleSaveEditedPath}
           />
         )}
-
-        {activeScript === 'arabic' && <SkeletalArabicPreview />}
 
         <SignatureGlyphUploader file={signatureFile} onChange={setSignatureFile} />
 

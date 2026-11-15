@@ -2,11 +2,12 @@ from pathlib import Path
 
 from fontTools.ttLib import TTFont
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from shapely.geometry import MultiPolygon, Polygon
 
-from arabic_font_engine.engine import ARABIC_LETTERS, AUTO_DERIVED_LETTERS, REQUIRED_IMAGE_LETTERS, BuildSettings, _derive_dot_family_shapes, _glyph_from_geometry, _image_geometry, build_font, build_font_from_vectors, shaped_glyph_names
+from arabic_font_engine.engine import ARABIC_LETTERS, AUTO_DERIVED_LETTERS, REQUIRED_IMAGE_LETTERS, BuildSettings, _derive_dot_family_shapes, _glyph_from_geometry, _image_geometry, build_font, build_font_from_form_images, build_font_from_vectors, required_arabic_form_keys, shaped_glyph_names, shaped_glyph_positions
 from arabic_font_engine.api import app
 from arabic_font_engine.evaluation import evaluate_glyph_image
 from arabic_font_engine.preprocessing import normalize_glyph_images
@@ -17,6 +18,15 @@ def _make_glyph(path: Path, *, offset: int = 0) -> None:
     image = Image.new("RGBA", (128, 128), (255, 255, 255, 255))
     draw = ImageDraw.Draw(image)
     draw.ellipse((28 + offset, 50, 86 + offset, 98), fill=(0, 0, 0, 255))
+    image.save(path)
+
+
+def _make_contextual_glyph(path: Path, *, variant: int) -> None:
+    image = Image.new("RGBA", (128, 128), (255, 255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((25, 45, 95, 95), fill=(0, 0, 0, 255))
+    if variant:
+        draw.rectangle((88, 55 + variant, 108, 65 + variant), fill=(0, 0, 0, 255))
     image.save(path)
 
 
@@ -60,11 +70,87 @@ def test_builds_ttf_and_substitutes_contextual_forms(tmp_path: Path) -> None:
     assert shaped_glyph_names(output, "اب") == ["uni0628.isol", "uni0627.isol"]
     assert font["glyf"]["uni0628.init"].xMin <= 0
     assert font["glyf"]["uni0628.fina"].xMax >= font["hmtx"]["uni0628.fina"][0]
+    assert "curs" not in {
+        record.FeatureTag
+        for record in font["GPOS"].table.FeatureList.FeatureRecord
+    }
+
+    connected = shaped_glyph_positions(output, "بب")
+    disconnected = shaped_glyph_positions(output, "اب")
+    assert [glyph.name for glyph in connected] == [
+        "uni0628.fina",
+        "uni0628.init",
+    ]
+    assert all(glyph.x_advance > 0 for glyph in connected)
+    assert all(glyph.x_offset == 0 for glyph in connected + disconnected)
 
     tuned_output = tmp_path / "Arabic-tuned.ttf"
     build_font(glyph_dir, tuned_output, BuildSettings(), allow_incomplete=True, profiles={0x0628: {"left_connector_angle": -12}})
     tuned_font = TTFont(tuned_output)
     assert list(font["glyf"]["uni0628.init"].coordinates) != list(tuned_font["glyf"]["uni0628.init"].coordinates)
+
+
+def test_builds_contextual_forms_from_separate_user_drawn_images(tmp_path: Path) -> None:
+    glyph_dir = tmp_path / "contextual-glyphs"
+    glyph_dir.mkdir()
+    form_keys = {
+        (0x0628, "isol"),
+        (0x0628, "init"),
+        (0x0628, "medi"),
+        (0x0628, "fina"),
+        (0x0627, "isol"),
+        (0x0627, "fina"),
+    }
+    for index, (codepoint, form) in enumerate(sorted(form_keys)):
+        _make_contextual_glyph(
+            glyph_dir / f"{codepoint:04X}.{form}.png",
+            variant=index,
+        )
+
+    output = tmp_path / "Arabic-contextual.ttf"
+    built = build_font_from_form_images(
+        glyph_dir,
+        output,
+        BuildSettings(),
+        allow_incomplete=True,
+    )
+
+    assert built == [0x0627, 0x0628]
+    assert shaped_glyph_names(output, "بب") == ["uni0628.fina", "uni0628.init"]
+    font = TTFont(output)
+    assert list(font["glyf"]["uni0628.init"].coordinates) != list(font["glyf"]["uni0628.isol"].coordinates)
+    assert list(font["glyf"]["uni0628.medi"].coordinates) != list(font["glyf"]["uni0628.fina"].coordinates)
+    assert "curs" not in {
+        record.FeatureTag
+        for record in font["GPOS"].table.FeatureList.FeatureRecord
+    }
+    assert font["glyf"]["uni0628.init"].xMin == 0
+    assert font["glyf"]["uni0628.medi"].xMin == 0
+    assert font["glyf"]["uni0628.medi"].xMax == font["hmtx"]["uni0628.medi"][0]
+    assert font["glyf"]["uni0628.fina"].xMax == font["hmtx"]["uni0628.fina"][0]
+    assert all(
+        glyph.x_offset == 0
+        for glyph in shaped_glyph_positions(output, "بب")
+    )
+
+
+def test_contextual_form_builder_rejects_missing_drawn_forms(tmp_path: Path) -> None:
+    glyph_dir = tmp_path / "incomplete-contextual-glyphs"
+    glyph_dir.mkdir()
+    _make_contextual_glyph(glyph_dir / "0628.isol.png", variant=0)
+
+    with pytest.raises(ValueError, match="Missing .* contextual glyph images"):
+        build_font_from_form_images(glyph_dir, tmp_path / "incomplete.ttf")
+
+
+def test_contextual_form_inventory_is_explicit_and_deduplicates_nonjoining_hamza() -> None:
+    forms = required_arabic_form_keys()
+
+    assert (0x0628, "isol") in forms
+    assert {(0x0628, form) for form in ("init", "medi", "fina")}.issubset(forms)
+    assert {(0x0627, form) for form in ("isol", "fina")}.issubset(forms)
+    assert (0x0627, "init") not in forms
+    assert {key for key in forms if key[0] == 0x0621} == {(0x0621, "isol")}
 
 
 def test_connected_forms_use_compact_advances_without_changing_arabic_shaping(tmp_path: Path) -> None:
@@ -308,6 +394,16 @@ def test_stage_two_adds_marks_gpos_and_lam_alef_ligature(tmp_path: Path) -> None
     assert "mark" in gpos_tags and "mkmk" in gpos_tags
     assert "liga" in gsub_tags and "rlig" in gsub_tags
     assert shaped_glyph_names(output, "لا") == ["lamalef"]
+    assert shaped_glyph_names(output, "سلام") == [
+        "uni0645.isol",
+        "lamalef",
+        "uni0633.init",
+    ]
+    assert font["glyf"]["lamalef"].xMax >= font["hmtx"]["lamalef"][0]
+    assert all(
+        glyph.x_offset == 0
+        for glyph in shaped_glyph_positions(output, "سلام")
+    )
     assert shaped_glyph_names(output, "لأ") == ["lamalefhamzaabove"]
     assert shaped_glyph_names(output, "لإ") == ["lamalefhamzabelow"]
     assert shaped_glyph_names(output, "لآ") == ["lamalefmadda"]
@@ -336,7 +432,51 @@ def test_common_hamza_carriers_are_composed_and_contextually_shaped(tmp_path: Pa
 def test_health_reports_hamza_composition_capability() -> None:
     response = TestClient(app).get("/api/health")
     assert response.status_code == 200
-    assert {"arabic-31", "arabic-hamza-composition", "arabic-dot-families", "noto-naskh-arabic-reference"}.issubset(response.json()["capabilities"])
+    assert {"arabic-31", "arabic-manual-contextual-forms", "arabic-hamza-composition", "arabic-dot-families", "noto-naskh-arabic-reference"}.issubset(response.json()["capabilities"])
+
+
+def test_contextual_image_endpoint_accepts_form_filename_and_reports_missing_forms() -> None:
+    import io
+
+    image = Image.new("RGB", (128, 128), "white")
+    ImageDraw.Draw(image).ellipse((20, 20, 90, 90), fill="black")
+    payload = io.BytesIO()
+    image.save(payload, format="PNG")
+    response = TestClient(app).post(
+        "/api/build-font-contextual",
+        files=[("glyphs", ("0628.isol.png", payload.getvalue(), "image/png"))],
+    )
+
+    assert response.status_code == 422
+    assert "Missing" in response.json()["detail"]
+
+
+def test_contextual_image_endpoint_builds_complete_manual_form_font() -> None:
+    import io
+
+    uploads = []
+    for index, (codepoint, form) in enumerate(sorted(required_arabic_form_keys())):
+        image = Image.new("RGB", (128, 128), "white")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((25, 45, 95, 95), fill="black")
+        if index % 3:
+            draw.rectangle((88, 55 + index % 8, 108, 65 + index % 8), fill="black")
+        payload = io.BytesIO()
+        image.save(payload, format="PNG")
+        uploads.append(
+            ("glyphs", (f"{codepoint:04X}.{form}.png", payload.getvalue(), "image/png"))
+        )
+
+    response = TestClient(app).post(
+        "/api/build-font-contextual",
+        files=uploads,
+        data={"font_name": "Manual Arabic Forms"},
+    )
+
+    assert response.status_code == 200
+    font = TTFont(io.BytesIO(response.content))
+    assert font["name"].getDebugName(1) == "Manual Arabic Forms"
+    assert "GSUB" in font
 
 
 def test_bundled_noto_reference_font_is_licensed_and_shapes_arabic(tmp_path: Path) -> None:

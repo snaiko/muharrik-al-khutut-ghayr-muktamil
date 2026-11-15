@@ -185,7 +185,13 @@ def normalize_geometry(geometry: BaseGeometry, *, translate_to_bearing: int | No
     return result  # type: ignore[return-value]
 
 
-def _image_geometry(image_path: Path, settings: BuildSettings, cell_size: tuple[int, int]) -> tuple[Geometry, int]:
+def _image_geometry(
+    image_path: Path,
+    settings: BuildSettings,
+    cell_size: tuple[int, int],
+    *,
+    side_bearings: tuple[int, int] | None = None,
+) -> tuple[Geometry, int]:
     """Trace one raster image into repaired, baseline-aligned geometry."""
     with Image.open(image_path) as source:
         rgba = source.convert("RGBA")
@@ -239,8 +245,14 @@ def _image_geometry(image_path: Path, settings: BuildSettings, cell_size: tuple[
         polygons.extend(_iter_polygons(polygon))
     geometry = normalize_geometry(unary_union(polygons))
     min_x, _, max_x, _ = geometry.bounds
-    geometry = normalize_geometry(geometry, translate_to_bearing=settings.side_bearing)
-    advance = int(round(max_x - min_x + 2 * settings.side_bearing))
+    left_bearing, right_bearing = side_bearings or (
+        settings.side_bearing,
+        settings.side_bearing,
+    )
+    if left_bearing < 0 or right_bearing < 0:
+        raise ValueError("glyph side bearings must be non-negative")
+    geometry = normalize_geometry(geometry, translate_to_bearing=left_bearing)
+    advance = int(round(max_x - min_x + left_bearing + right_bearing))
     return geometry, max(advance, settings.side_bearing * 2)
 
 
@@ -366,18 +378,14 @@ def _mark_shapes(settings: BuildSettings) -> dict[int, tuple[Geometry, str]]:
     return shapes
 
 
-def _base_anchors(geometry: BaseGeometry, settings: BuildSettings | None = None) -> dict[str, tuple[int, int]]:
-    """Derive stable mark and cursive anchors from a normalized glyph box."""
+def _base_anchors(geometry: BaseGeometry) -> dict[str, tuple[int, int]]:
+    """Derive mark anchors from the normalized glyph bounds."""
     min_x, min_y, max_x, max_y = geometry.bounds
     center_x = int(round((min_x + max_x) / 2))
-    requested_join = (settings.baseline_units + settings.join_height) if settings else min_y + (max_y - min_y) * 0.30
-    join_y = int(round(np.clip(requested_join, min_y, max_y)))
     return {
         "top": (center_x, int(round(max_y + 24))),
         "bottom": (center_x, int(round(min_y - 24))),
         "right": (int(round(max_x)), int(round((min_y + max_y) / 2))),
-        "entry": (int(round(min_x)), join_y),
-        "exit": (int(round(max_x)), join_y),
     }
 
 
@@ -434,6 +442,7 @@ def _lam_alef_shapes(source_shapes: Mapping[int, tuple[Geometry, int]], settings
             lam_advance + alef_advance - settings.side_bearing,
             int(round(geometry.bounds[2] - geometry.bounds[0] + 2 * settings.side_bearing)),
         )
+        geometry = _add_connector(geometry, "right", advance, settings)
         result[name] = (geometry, advance)
     return result
 
@@ -774,6 +783,43 @@ def _read_labeled_images(input_dir: Path, allow_incomplete: bool) -> dict[int, P
     return by_codepoint
 
 
+def required_arabic_form_keys() -> frozenset[tuple[int, str]]:
+    """Return each Arabic base glyph's distinct contextual forms to draw."""
+    required: set[tuple[int, str]] = set()
+    for codepoint in ARABIC_LETTERS:
+        forms = ("isol",) if codepoint == 0x0621 else (
+            ("isol", "fina") if codepoint in RIGHT_JOINING else FORMS
+        )
+        required.update((codepoint, form) for form in forms)
+    return frozenset(required)
+
+
+def _read_labeled_form_images(input_dir: Path, allow_incomplete: bool) -> dict[tuple[int, str], Path]:
+    """Read Unicode-and-form-labelled images and enforce valid form coverage."""
+    by_form: dict[tuple[int, str], Path] = {}
+    required_forms = required_arabic_form_keys()
+    for path in sorted(input_dir.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        match = re.fullmatch(r"(?:uni|u)?([0-9a-fA-F]{4,6})\.(isol|init|medi|fina)", path.stem, re.IGNORECASE)
+        if not match:
+            raise ValueError(f"Name each image as CODEPOINT.FORM.png, e.g. 0628.init.png: {path.name}")
+        codepoint, form = int(match.group(1), 16), match.group(2).lower()
+        key = (codepoint, form)
+        if key not in required_forms:
+            raise ValueError(f"U+{codepoint:04X} does not have a supported {form} form")
+        if key in by_form:
+            raise ValueError(f"Duplicate image for U+{codepoint:04X} {form} form")
+        by_form[key] = path
+    if not by_form:
+        raise ValueError(f"No contextual glyph images found in {input_dir}")
+    missing = required_forms - set(by_form)
+    if missing and not allow_incomplete:
+        labels = ", ".join(f"U+{codepoint:04X}.{form}" for codepoint, form in sorted(missing))
+        raise ValueError(f"Missing {len(missing)} required Arabic contextual glyph images: {labels}.")
+    return by_form
+
+
 def _build_from_shapes(
     source_shapes: Mapping[int, tuple[Geometry, int]],
     output_path: Path,
@@ -782,9 +828,12 @@ def _build_from_shapes(
     profiles: Mapping[int, Mapping[str, float]] | None,
     font_name: str,
     kerning: Mapping[tuple[int, int], int] | None,
+    form_shapes: Mapping[tuple[int, str], tuple[Geometry, int]] | None = None,
+    calibrate_style: bool = True,
 ) -> list[int]:
     """Assemble OpenType tables from already normalized glyph shapes."""
-    settings = _calibrate_style(source_shapes, settings)
+    if calibrate_style:
+        settings = _calibrate_style(source_shapes, settings)
     missing = sorted(set(ARABIC_LETTERS) - set(source_shapes))
     if missing and not allow_incomplete:
         raise ValueError(f"Missing {len(missing)} Arabic glyphs: {', '.join(f'U+{cp:04X}' for cp in missing)}")
@@ -825,21 +874,33 @@ def _build_from_shapes(
         joining_body = normalize_geometry(
             translate(body, xoff=settings.joining_side_bearing - body_min_x, yoff=0)
         )
-        if codepoint not in RIGHT_JOINING:
-            variants["init"] = _add_connector(joining_body, "left", joining_advance, glyph_settings)
-            variants["medi"] = _add_connector(variants["init"], "right", joining_advance, glyph_settings)
-        variants["fina"] = _add_connector(joining_body, "right", joining_advance, glyph_settings)
         supported_forms = ("isol", "fina") if codepoint in RIGHT_JOINING else FORMS
+        has_manual_forms = form_shapes is not None and (codepoint, "isol") in form_shapes
+        if has_manual_forms:
+            variants = {
+                form: form_shapes.get((codepoint, form), (body, advance))[0]
+                for form in supported_forms
+            }
+        else:
+            if codepoint not in RIGHT_JOINING:
+                variants["init"] = _add_connector(joining_body, "left", joining_advance, glyph_settings)
+                variants["medi"] = _add_connector(variants["init"], "right", joining_advance, glyph_settings)
+            variants["fina"] = _add_connector(joining_body, "right", joining_advance, glyph_settings)
         for form in supported_forms:
             name = f"{base}.{form}"
             glyph_order.append(name)
             glyphs[name] = _glyph_from_geometry(variants[form])
-            metrics[name] = (advance if form == "isol" else joining_advance, 0)
-            anchors[name] = _base_anchors(variants[form], glyph_settings)
+            form_advance = (
+                form_shapes[(codepoint, form)][1]
+                if has_manual_forms and form_shapes is not None and (codepoint, form) in form_shapes
+                else advance if form == "isol" else joining_advance
+            )
+            metrics[name] = (form_advance, 0)
+            anchors[name] = _base_anchors(variants[form])
         glyph_order.append(base)
         glyphs[base] = _glyph_from_geometry(body)
         metrics[base] = (advance, 0)
-        anchors[base] = _base_anchors(body, glyph_settings)
+        anchors[base] = _base_anchors(body)
         cmap[codepoint] = base
 
     # Add generated combining marks with zero advance and an attachment
@@ -857,7 +918,7 @@ def _build_from_shapes(
         glyph_order.append(ligature_name)
         glyphs[ligature_name] = _glyph_from_geometry(geometry)
         metrics[ligature_name] = (advance, 0)
-        anchors[ligature_name] = _base_anchors(geometry, settings)
+        anchors[ligature_name] = _base_anchors(geometry)
         cmap[LIGATURE_CODEPOINTS[ligature_name]] = ligature_name
 
     builder = FontBuilder(settings.units_per_em, isTTF=True)
@@ -898,6 +959,54 @@ def build_font(input_dir: Path, output_path: Path, settings: BuildSettings = Bui
     return _build_from_shapes(source_shapes, output_path, settings, allow_incomplete, profiles, font_name, kerning)
 
 
+def build_font_from_form_images(
+    input_dir: Path,
+    output_path: Path,
+    settings: BuildSettings = BuildSettings(),
+    allow_incomplete: bool = False,
+    font_name: str = "Arabic Handwritten Forms",
+) -> list[int]:
+    """Build a font from separately drawn, Unicode-labelled Arabic forms."""
+    by_form = _read_labeled_form_images(input_dir, allow_incomplete)
+    dimensions: set[tuple[int, int]] = set()
+    for path in by_form.values():
+        with Image.open(path) as image:
+            dimensions.add(image.size)
+    if len(dimensions) != 1:
+        raise ValueError("All contextual glyph images must use the same canvas dimensions and shared baseline")
+    cell_size = next(iter(dimensions))
+    form_side_bearings = {
+        "isol": (settings.side_bearing, settings.side_bearing),
+        "init": (0, settings.joining_side_bearing),
+        "medi": (0, 0),
+        "fina": (settings.joining_side_bearing, 0),
+    }
+    form_shapes = {
+        key: _image_geometry(
+            path,
+            settings,
+            cell_size,
+            side_bearings=form_side_bearings[key[1]],
+        )
+        for key, path in by_form.items()
+    }
+    source_shapes = {
+        codepoint: form_shapes[(codepoint, "isol")]
+        for codepoint in ARABIC_LETTERS
+        if (codepoint, "isol") in form_shapes
+    }
+    return _build_from_shapes(
+        source_shapes,
+        output_path,
+        settings,
+        allow_incomplete,
+        None,
+        font_name,
+        None,
+        form_shapes,
+    )
+
+
 def build_font_from_vectors(vectors: Mapping[int, Sequence[Contour]], output_path: Path, settings: BuildSettings = BuildSettings(), allow_incomplete: bool = False, font_name: str = "Arabic Vector Font", kerning: Mapping[tuple[int, int], int] | None = None) -> list[int]:
     """Build a TTF from Unicode codepoints mapped to vector contours."""
     source_shapes = {int(codepoint): geometry_from_contours(contours, settings) for codepoint, contours in vectors.items()}
@@ -916,8 +1025,25 @@ def ttf_to_woff2(ttf_bytes: bytes) -> bytes:
     return target.getvalue()
 
 
-def shaped_glyph_names(font_path: Path, text: str) -> list[str]:
-    """Return HarfBuzz-selected glyph names for RTL Arabic text."""
+@dataclass(frozen=True)
+class ShapedGlyph:
+    """A glyph and its HarfBuzz advances/offsets in font units."""
+
+    name: str
+    cluster: int
+    x_advance: int
+    y_advance: int
+    x_offset: int
+    y_offset: int
+
+
+def shaped_glyph_positions(
+    font_path: Path,
+    text: str,
+    *,
+    cursive: bool = True,
+) -> list[ShapedGlyph]:
+    """Return shaped RTL Arabic glyphs with positioning enabled or disabled."""
     import uharfbuzz as hb
     from fontTools.ttLib import TTFont
 
@@ -932,5 +1058,20 @@ def shaped_glyph_names(font_path: Path, text: str) -> list[str]:
     buffer.direction = "rtl"
     buffer.script = "arab"
     buffer.language = "ar"
-    hb.shape(hb_font, buffer)
-    return [order[info.codepoint] for info in buffer.glyph_infos]
+    hb.shape(hb_font, buffer, {"curs": cursive})
+    return [
+        ShapedGlyph(
+            name=order[info.codepoint],
+            cluster=info.cluster,
+            x_advance=position.x_advance,
+            y_advance=position.y_advance,
+            x_offset=position.x_offset,
+            y_offset=position.y_offset,
+        )
+        for info, position in zip(buffer.glyph_infos, buffer.glyph_positions)
+    ]
+
+
+def shaped_glyph_names(font_path: Path, text: str) -> list[str]:
+    """Return HarfBuzz-selected glyph names for RTL Arabic text."""
+    return [glyph.name for glyph in shaped_glyph_positions(font_path, text)]

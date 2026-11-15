@@ -82,13 +82,13 @@ const ArabicCharacterGrid: React.FC<ArabicCharacterGridProps> = ({
       <Card className="w-full" dir="rtl">
         <CardHeader>
           <CardTitle className="text-xl flex items-center gap-2 flex-wrap">
-            🇸🇦 شبكة الحروف العربية (الشكل المنفصل فقط)
+            🇸🇦 شبكة الحروف العربية
             <span className="text-sm font-normal text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded">
               {filledCount}/{requiredCount} مصادر
             </span>
           </CardTitle>
           <p className="text-sm text-gray-600 mt-2">
-            لمحرك Python، ارفع صور الأشكال المنفصلة للحروف الأساسية ({requiredCount} صورة مصدر). يشتق آليًا عشرة أشكال من عائلات النقاط، بعد التحقق من انفصال النقاط عن جسم الحرف؛ يمكنك رفع صورة لأي شكل مشتق لتجاوز ذلك. أما المحركات الأخرى فتحتاج صور الأشكال الـ31. كما يبني Python أشكال الاتصال ويركب «آ، أ، إ، ؤ، ئ».
+            هذا المسار يقبل صورة أساسية لكل حرف، ويولّد بعض الأشكال المشتقة. عند اختيار مسار Python ستظهر شبكة منفصلة لرفع كل شكل سياقي مرسوم يدويًا.
           </p>
 
           {/* Batch upload toolbar */}
@@ -107,7 +107,7 @@ const ArabicCharacterGrid: React.FC<ArabicCharacterGridProps> = ({
               size="sm"
             >
               <Upload className="w-4 h-4" />
-              رفع الحروف الأساسية دفعة واحدة
+              رفع صور الحروف دفعة واحدة
             </Button>
 
             <div className="flex items-center gap-2 text-sm">

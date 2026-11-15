@@ -60,6 +60,26 @@ This project is built with:
 - shadcn-ui
 - Tailwind CSS
 
+## Arabic vector-font format prototype
+
+Open `/vector-studio` to experiment with the app's local, editable `.avf.json`
+draft format. It stores SVG path data for Arabic contextual forms, advances,
+and optional `joinPrev` / `joinNext` anchors. The preview selects isolated,
+initial, medial, and final forms deterministically from the Arabic joining
+rules. SVG imports may use any positive `viewBox`; path coordinates are scaled
+proportionally and centered in the `1000 × 1000` workspace. Imports currently
+support SVGs made only of paths, without path transforms.
+
+The format is experimental and app-specific: this prototype does not export
+TTF/OTF, handle arbitrary scripts, or replace a production text-shaping engine.
+Use **Download AVF** to keep a portable copy of the current draft.
+
+The Arabic contextual image workflow stores each labeled form image in this
+browser's IndexedDB and restores it on return. These drafts are device-local;
+they are not a shared training corpus. Building a font sends the selected
+images to the configured Python font engine. The current engine builds from the
+forms supplied by the user; it does not train a model or infer missing forms.
+
 ## How can I deploy this project?
 
 Simply open [Lovable](https://lovable.dev/projects/e79c57c4-8f8a-49e2-b911-080e7cbeede6) and click on Share -> Publish.

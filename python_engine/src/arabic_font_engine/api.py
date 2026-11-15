@@ -16,13 +16,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 import uvicorn
 
-from .engine import ARABIC_LETTERS, REQUIRED_IMAGE_LETTERS, BuildSettings, build_font, build_font_from_vectors, ttf_to_woff2
+from .engine import ARABIC_LETTERS, REQUIRED_IMAGE_LETTERS, BuildSettings, build_font, build_font_from_form_images, build_font_from_vectors, required_arabic_form_keys, ttf_to_woff2
 from .preprocessing import normalize_glyph_images
 from .reference_font import REFERENCE_FONT_FILENAME, REFERENCE_LICENSE_FILENAME, read_reference_font, read_reference_license
 
 MAX_GLYPH_BYTES = 8 * 1024 * 1024
+MAX_CONTEXTUAL_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_FONT_BYTES = 16 * 1024 * 1024
 IMAGE_NAME = re.compile(r"(?:uni|u)?([0-9a-fA-F]{4,6})\.(png|jpe?g|tiff?|bmp|webp|gif)\Z", re.IGNORECASE)
+FORM_IMAGE_NAME = re.compile(r"(?:uni|u)?([0-9a-fA-F]{4,6})\.(isol|init|medi|fina)\.(png|jpe?g|tiff?|bmp|webp|gif)\Z", re.IGNORECASE)
 SUPPORTED_FORMATS = {"ttf", "woff2"}
 
 app = FastAPI(title="Arabic Image Font Engine", version="0.2.0")
@@ -100,7 +102,7 @@ def _validate_image_sources(codepoints: set[int]) -> None:
 @app.get("/api/health")
 def health() -> dict[str, object]:
     """Return a small machine-readable capability document."""
-    return {"status": "ready", "engine": "python-fonttools", "protocol": 2, "capabilities": ["arabic-31", "arabic-hamza-composition", "arabic-dot-families", "ttf", "woff2", "opentype-gsub", "opentype-gpos-kern", "opentype-mark-to-base", "opentype-mark-to-mark", "lam-alef-ligature", "harfbuzz-shape", "vector-input", "noto-naskh-arabic-reference"]}
+    return {"status": "ready", "engine": "python-fonttools", "protocol": 2, "capabilities": ["arabic-31", "arabic-manual-contextual-forms", "arabic-hamza-composition", "arabic-dot-families", "ttf", "woff2", "opentype-gsub", "opentype-gpos-kern", "opentype-mark-to-base", "opentype-mark-to-mark", "lam-alef-ligature", "harfbuzz-shape", "vector-input", "noto-naskh-arabic-reference"]}
 
 
 @app.get("/api/reference-font")
@@ -211,6 +213,81 @@ async def build_font_endpoint(
     except Exception as error:
         _cleanup(str(temp_dir))
         raise HTTPException(status_code=422, detail=f"تعذر بناء الخط: {error}") from error
+
+
+@app.post("/api/build-font-contextual")
+async def build_contextual_font_endpoint(
+    background_tasks: BackgroundTasks,
+    glyphs: Annotated[list[UploadFile], File(...)],
+    font_name: Annotated[str, Form()] = "Arabic Handwritten Forms",
+    threshold: Annotated[int, Form()] = 160,
+    output_format: Annotated[str, Form()] = "ttf",
+) -> Response:
+    """Build a font from user-drawn Arabic isolated, initial, medial and final forms."""
+    output_format = _format_name(output_format)
+    if not 1 <= threshold <= 255:
+        raise HTTPException(status_code=422, detail="عتبة التحويل يجب أن تكون بين 1 و255")
+    if not font_name.strip() or len(font_name) > 64:
+        raise HTTPException(status_code=422, detail="اسم الخط مطلوب ويجب ألا يتجاوز 64 حرفًا")
+    if len(glyphs) > len(required_arabic_form_keys()):
+        raise HTTPException(status_code=422, detail="عدد الصور يتجاوز مجموعة الأشكال السياقية العربية المطلوبة")
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="arabic-contextual-font-"))
+    input_dir, output_path = temp_dir / "glyphs", temp_dir / "arabic-font.ttf"
+    input_dir.mkdir()
+    try:
+        uploaded: list[tuple[str, bytes]] = []
+        seen: set[tuple[int, str]] = set()
+        required_forms = required_arabic_form_keys()
+        total_upload_bytes = 0
+        for upload in glyphs:
+            filename = Path(upload.filename or "").name
+            match = FORM_IMAGE_NAME.fullmatch(filename)
+            if not match:
+                raise HTTPException(
+                    status_code=422,
+                    detail="سمّ الصور بالشكل CODEPOINT.FORM.png، مثل 0628.init.png",
+                )
+            key = (int(match.group(1), 16), match.group(2).lower())
+            if key not in required_forms:
+                raise HTTPException(status_code=422, detail=f"الشكل {key[1]} غير مطلوب للحرف U+{key[0]:04X}")
+            if key in seen:
+                raise HTTPException(status_code=422, detail=f"تم تكرار صورة U+{key[0]:04X} للشكل {key[1]}")
+            seen.add(key)
+            content = await upload.read(MAX_GLYPH_BYTES + 1)
+            if len(content) > MAX_GLYPH_BYTES:
+                raise HTTPException(status_code=413, detail=f"حجم الصورة {filename} يتجاوز 8 ميغابايت")
+            total_upload_bytes += len(content)
+            if total_upload_bytes > MAX_CONTEXTUAL_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="مجموع أحجام صور الأشكال السياقية يتجاوز 64 ميغابايت")
+            uploaded.append((filename, content))
+
+        normalized = await run_in_threadpool(normalize_glyph_images, uploaded, threshold)
+        for filename, image in normalized.items():
+            match = FORM_IMAGE_NAME.fullmatch(filename)
+            if match is None:
+                raise HTTPException(status_code=422, detail="اسم صورة الشكل السياقي غير صالح")
+            image.save(input_dir / f"{int(match.group(1), 16):04X}.{match.group(2).lower()}.png")
+        await run_in_threadpool(
+            build_font_from_form_images,
+            input_dir,
+            output_path,
+            BuildSettings(threshold=threshold),
+            False,
+            font_name,
+        )
+        payload = output_path.read_bytes()
+        background_tasks.add_task(_cleanup, str(temp_dir))
+        return _response_for_ttf(payload, output_format)
+    except HTTPException:
+        _cleanup(str(temp_dir))
+        raise
+    except ValueError as error:
+        _cleanup(str(temp_dir))
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        _cleanup(str(temp_dir))
+        raise HTTPException(status_code=422, detail=f"تعذر بناء الخط من الأشكال السياقية: {error}") from error
 
 
 @app.post("/api/build-font-vectors")

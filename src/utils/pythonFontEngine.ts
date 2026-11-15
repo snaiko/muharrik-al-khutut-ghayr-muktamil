@@ -2,6 +2,7 @@ const PYTHON_API_BASE = (import.meta.env.VITE_PYTHON_ENGINE_URL || '/api').repla
 const PYTHON_TIMEOUT_MS = 90_000;
 const REQUIRED_CAPABILITIES = [
   'arabic-31',
+  'arabic-manual-contextual-forms',
   'arabic-hamza-composition',
   'arabic-dot-families',
   'ttf',
@@ -83,11 +84,11 @@ export async function checkPythonFontEngine(): Promise<void> {
   }
 }
 
-export async function requestPythonFontBuild(form: FormData): Promise<Response> {
+async function requestPythonBuild(path: string, form: FormData): Promise<Response> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const response = await fetchWithTimeout(`${PYTHON_API_BASE}/build-font`, {
+      const response = await fetchWithTimeout(`${PYTHON_API_BASE}${path}`, {
         method: 'POST',
         body: form,
       });
@@ -105,6 +106,14 @@ export async function requestPythonFontBuild(form: FormData): Promise<Response> 
   throw new PythonEngineUnavailableError(
     `تعذر بناء الخط بعد 3 محاولات: ${errorMessage(lastError)}`,
   );
+}
+
+export function requestPythonFontBuild(form: FormData): Promise<Response> {
+  return requestPythonBuild('/build-font', form);
+}
+
+export function requestPythonContextualFontBuild(form: FormData): Promise<Response> {
+  return requestPythonBuild('/build-font-contextual', form);
 }
 
 export async function requestNotoReferenceFont(): Promise<Blob> {

@@ -22,10 +22,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx>=0.27"]
+mxfont = ["torch>=2.0", "torchvision>=0.15", "scipy>=1.10", "scikit-image>=0.21", "sconf>=0.2", "tqdm>=4.66"]
 
 [project.scripts]
 arabic-font = "arabic_font_engine.cli:main"
 arabic-font-api = "arabic_font_engine.api:run_server"
+arabic-mxfont = "arabic_font_engine.mxfont_integration:main"
+arabic-cursive-anchor-experiment = "arabic_font_engine.cursive_anchor_experiment:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
