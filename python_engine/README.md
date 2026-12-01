@@ -197,6 +197,32 @@ arabic-mxfont improve-joining --fonts-dir "C:\Windows\Fonts" --workspace ".mxfon
 
 يحفظ التقرير والوزن الأفضل محليًا في `runs/arabic-joining`. هذه الخطوة تتعلم شكل glyph الابتدائي/الوسطي/النهائي، لكنها لا تجعل النموذج يحدد تشكيل الكلمات، ولا تتعلم مواضع اتصال كل زوج من الحروف؛ كما أن صور MX-Font ليست خطًا قابلًا للتثبيت. يلزم لاحقًا تحويل الحدود إلى glyphs واختبار GSUB/GPOS والوصل الفعلي بواسطة HarfBuzz.
 
+### تجهيز بيانات سياقية من مجموعة الأبحاث
+
+يمكن فحص حزمة `arabic-font-research-prep` وتجهيز حلقات إدخال للمولّد دون بدء تدريب:
+
+```powershell
+python -m arabic_font_engine.mxfont_contextual_adapter prepare --handoff-dir ".mxfont-data\research-handoff\payload" --output-dir ".mxfont-data\research-handoff\mxfont-episodes"
+python -m arabic_font_engine.mxfont_contextual_adapter smoke --handoff-dir ".mxfont-data\research-handoff\payload" --prepared-dir ".mxfont-data\research-handoff\mxfont-episodes" --output-dir ".mxfont-data\research-handoff\forward-smoke" --checkpoint ".mxfont-data\arabic-unicode\runs\fewshot-adaptation\best_generator.pth" --device cpu
+```
+
+يتحقق `prepare` من بصمات الصور، وموافقات الخطوط، وتقسيم العائلات، ثم يطابق سياق HarfBuzz الدقيق مع صورة محتوى من عائلة أخرى في التقسيم نفسه. في الحزمة الحالية أُعدّت 1,130 حلقة تدريب و268 تحقق و276 اختبار؛ استُبعدت 58 حلقة لغياب مصدر محتوى مطابق، بدل استخدام سياق تقريبي. يجب تثبيت إضافة MX-Font (`python -m pip install -e ".[mxfont]"`) لتشغيل الأمرين.
+
+`smoke` يختبر تمريرًا أماميًا فقط باستخدام checkpoint محلي يحدده المستخدم صراحةً؛ لا ينشئ optimizer ولا يحدّث الأوزان. وهو اختبار توافق، لا مقياس جودة. لا يمرر المولّد metadata السياق العربي كإشارة شرطية؛ في التجربة أدناه يصل السياق عبر صورة المحتوى المطابقة فقط، كما أن مخرجات MX-Font صور glyphs وليست خطًا قابلًا للاستخدام.
+
+يمكن الآن تشغيل تجربة تدريب مضبوطة على **مولّد MX-Font نفسه** باستخدام صور المحتوى ذات السياق المطابق، ومراجع الأسلوب من الخط الهدف:
+
+```powershell
+python -m arabic_font_engine.mxfont_contextual_training `
+  --handoff-dir ".mxfont-data\research-handoff\payload" `
+  --prepared-dir ".mxfont-data\research-handoff\mxfont-episodes" `
+  --output-dir ".mxfont-data\research-handoff\contextual-pilot" `
+  --checkpoint ".mxfont-data\arabic-unicode\runs\fewshot-adaptation\best_generator.pth" `
+  --steps 10 --eval-every 5 --device cpu
+```
+
+هذا تدريب فعلي للمولّد فقط، ولا يشغّل `FactTrainer` الأصلي أو يضيف فرعًا صريحًا لبيانات Unicode والسياق. لتقليل تحسن الخلفية على حساب شكل الحبر، يستخدم خسارة L1 موزونة بتركيز أعلى على حبر الهدف، وحوافًا، وsoft Dice. يختار checkpoint وفق `mean_foreground_l1 - 0.25 * mean_iou`؛ ويعرض التقرير مقاييس الحبر والخلفية وخط أساس صورة المحتوى الخام على مجموعة الأمثلة نفسها. لا يحفظ `adapted_generator.pth` إلا عند تحسن التحقق بمقدار 0.001 على الأقل. يقارن المصدر والوزن المختار على الاختبار بعد الاختيار، من دون استخدام الاختبار للاختيار، وينشئ لوحات مقارنة للمراجعة البصرية. اقرأ `training_report.json` واللوحات قبل اعتماد أي وزن. النتيجة تظل صور glyphs وليست خطًا جاهزًا.
+
 ### تجربة نموذج مواضع الوصل
 
 الأمر `arabic-cursive-anchor-experiment` يدرب نموذجًا عصبيًا صغيرًا (MLP، بطبقتين مخفيتين) على تصحيح الموضع النسبي بين زوجي glyphs عربيين. تُستخرج الأهداف من الفرق الذي يطبقه HarfBuzz عند تفعيل/تعطيل ميزة OpenType `curs`؛ وتُحجز ملفات `data/val` كاملة للتحقق. يحفظ التشغيل وزنًا مرشحًا وتقريرًا وورقة SVG تقارن الوصل دون الميزة، وبعد تصحيح النموذج، ونتيجة تشكيل الخط المرجعي.
