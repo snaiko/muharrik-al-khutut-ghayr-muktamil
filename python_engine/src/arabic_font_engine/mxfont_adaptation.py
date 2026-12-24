@@ -163,14 +163,12 @@ def _evaluate(
             for char in test_chars:
                 if char not in supported or char in refs:
                     continue
-                style, content, target = _episode_tensors(
-                    font_path,
-                    anchor_path,
-                    refs,
-                    char,
-                    device,
-                    transform,
-                )
+                try:
+                    style, content, target = _episode_tensors(
+                        font_path, anchor_path, refs, char, device, transform
+                    )
+                except (OSError, ValueError):
+                    continue
                 prediction = model.gen_from_style_char(style, content)
                 l1 = torch.nn.functional.l1_loss(prediction, target).item()
                 generated_mask = prediction[0, 0].cpu().numpy() < 0.0
@@ -313,28 +311,30 @@ def run_adaptation(
     started = time.monotonic()
     train_loss = float("nan")
 
+    skipped_episodes = 0
     for step in range(1, steps + 1):
-        font_path, supported_chars = random.choice(training_fonts)
-        available = tuple(
-            char
-            for char in supported_chars
-            if char in training_chars and char in _ARABIC_LETTERS_FOR_EPISODES
-        )
-        if len(available) < 3:
-            continue
-        target_char = random.choice(available)
-        style_pool = tuple(char for char in available if char != target_char)
-        style_chars = tuple(
-            random.sample(style_pool, k=min(4, len(style_pool)))
-        )
-        style, content, target = _episode_tensors(
-            font_path,
-            _ARABIC_ANCHOR,
-            style_chars,
-            target_char,
-            device,
-            transform,
-        )
+        for _ in range(32):
+            font_path, supported_chars = random.choice(training_fonts)
+            available = tuple(
+                char
+                for char in supported_chars
+                if char in training_chars and char in _ARABIC_LETTERS_FOR_EPISODES
+            )
+            if len(available) < 3:
+                skipped_episodes += 1
+                continue
+            target_char = random.choice(available)
+            style_pool = tuple(char for char in available if char != target_char)
+            style_chars = tuple(random.sample(style_pool, k=min(4, len(style_pool))))
+            try:
+                style, content, target = _episode_tensors(
+                    font_path, _ARABIC_ANCHOR, style_chars, target_char, device, transform
+                )
+                break
+            except (OSError, ValueError):
+                skipped_episodes += 1
+        else:
+            raise RuntimeError("Could not render a usable training episode after 32 attempts.")
         model.train()
         optimizer.zero_grad(set_to_none=True)
         prediction = model.gen_from_style_char(style, content)
@@ -416,6 +416,7 @@ def run_adaptation(
         "seed": seed,
         "requested_steps": steps,
         "completed_steps": history[-1]["step"],
+        "skipped_unrenderable_episodes": skipped_episodes,
         "learning_rate": learning_rate,
         "reference_characters": [f"U+{ord(char):04X}" for char in reference_chars],
         "validation_target_characters": [
