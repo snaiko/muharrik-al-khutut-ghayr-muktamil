@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from fontTools import unicodedata as font_unicode
+from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
+
+from .font_corpus import family_key, font_family_name
 
 
 _MXFONT_ROOT = Path(__file__).resolve().parents[2] / "vendor" / "mxfont"
@@ -36,37 +39,42 @@ class FontInfo:
 def _font_info(path: Path) -> FontInfo:
     font = TTFont(path, lazy=True)
     try:
-        cmap: set[str] = set()
-        for table in font["cmap"].tables:
-            if table.isUnicode():
-                cmap.update(
-                    chr(codepoint)
-                    for codepoint in table.cmap
-                    if codepoint <= 0x10FFFF
-                )
-        name_table = font["name"]
-        family = path.stem
-        for record in name_table.names:
-            if record.nameID == 1:
-                candidate = record.toUnicode().strip()
-                if candidate:
-                    family = candidate
-                    break
+        cmap = font.getBestCmap() or {}
+        glyphs = font.getGlyphSet()
+        visible: set[str] = set()
+        for char in _ARABIC_LETTERS:
+            glyph_name = cmap.get(ord(char))
+            if not glyph_name or glyph_name == ".notdef":
+                continue
+            try:
+                pen = BoundsPen(glyphs)
+                glyphs[glyph_name].draw(pen)
+            except (KeyError, ValueError, NotImplementedError):
+                continue
+            if pen.bounds is not None:
+                left, bottom, right, top = pen.bounds
+                if right > left and top > bottom:
+                    visible.add(char)
+        family = font_family_name(font, path.stem)
     finally:
         font.close()
 
-    return FontInfo(path, family, frozenset(cmap.intersection(_ARABIC_LETTERS)))
+    return FontInfo(path, family, frozenset(visible))
 
 
 def _font_groups(fonts: list[FontInfo]) -> dict[str, list[FontInfo]]:
     groups: dict[str, list[FontInfo]] = {}
     for font in fonts:
-        key = font.family.casefold()
+        key = family_key(font.family)
         groups.setdefault(key, []).append(font)
     return groups
 
 
-def prepare_dataset(font_dir: Path, workspace: Path) -> dict[str, Any]:
+def prepare_dataset(
+    font_dir: Path,
+    workspace: Path,
+    family_split_manifest: Path | None = None,
+) -> dict[str, Any]:
     font_dir = font_dir.expanduser().resolve()
     workspace = workspace.expanduser().resolve()
     if not font_dir.is_dir():
@@ -92,16 +100,68 @@ def prepare_dataset(font_dir: Path, workspace: Path) -> dict[str, Any]:
             "for a family-separated train/validation split."
         )
 
-    candidates = []
-    for validation_keys in itertools.combinations(sorted(groups), 2):
-        validation_fonts = [
+    if family_split_manifest is None:
+        candidates = []
+        for validation_keys in itertools.combinations(sorted(groups), 2):
+            validation_fonts = [
+                font for key in validation_keys for font in groups[key]
+            ]
+            shared = set.intersection(*(set(font.chars) for font in validation_fonts))
+            candidates.append((len(shared), validation_keys, shared))
+        _, validation_keys, validation_shared = max(
+            candidates, key=lambda item: (item[0], item[1])
+        )
+    else:
+        split_manifest_path = family_split_manifest.expanduser().resolve()
+        if not split_manifest_path.is_file():
+            raise ValueError(f"Family split manifest does not exist: {split_manifest_path}")
+        split_manifest = json.loads(split_manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(split_manifest, dict):
+            raise ValueError("Family split manifest must be a JSON object mapping family to split.")
+        split_by_family = {
+            family_key(str(family)): str(split).casefold()
+            for family, split in split_manifest.items()
+        }
+        grouped_families = {
+            key: group[0].family for key, group in groups.items()
+        }
+        missing_families = [
+            family for family in grouped_families.values()
+            if family_key(family) not in split_by_family
+        ]
+        if missing_families:
+            raise ValueError(
+                "Family split manifest is missing Arabic font families: "
+                + ", ".join(sorted(set(missing_families)))
+            )
+        invalid_splits = sorted(
+            {
+                split_by_family[family_key(family)]
+                for family in grouped_families.values()
+                if split_by_family[family_key(family)] not in {"train", "validation"}
+            }
+        )
+        if invalid_splits:
+            raise ValueError(
+                "Family split values must be 'train' or 'validation'; found: "
+                + ", ".join(invalid_splits)
+            )
+        validation_keys = tuple(
+            key for key, family in grouped_families.items()
+            if split_by_family[family_key(family)] == "validation"
+        )
+        training_keys = tuple(key for key in groups if key not in validation_keys)
+        if not validation_keys or len(training_keys) < 2:
+            raise ValueError(
+                "The family split manifest must assign at least one family to validation "
+                "and at least two families to training."
+            )
+        validation_fonts_for_split = [
             font for key in validation_keys for font in groups[key]
         ]
-        shared = set.intersection(*(set(font.chars) for font in validation_fonts))
-        candidates.append((len(shared), validation_keys, shared))
-    _, validation_keys, validation_shared = max(
-        candidates, key=lambda item: (item[0], item[1])
-    )
+        validation_shared = set.intersection(
+            *(set(font.chars) for font in validation_fonts_for_split)
+        )
     training_fonts = [
         font for key, group in groups.items() if key not in validation_keys for font in group
     ]
@@ -215,6 +275,17 @@ def prepare_dataset(font_dir: Path, workspace: Path) -> dict[str, Any]:
         ],
         "training_characters": "".join(training_chars),
         "validation_characters": "".join(validation_chars),
+        "family_split_manifest": (
+            str(family_split_manifest.expanduser().resolve())
+            if family_split_manifest is not None
+            else None
+        ),
+        "training_families": sorted(
+            {font.family for font in training_fonts}, key=str.casefold
+        ),
+        "validation_families": sorted(
+            {font.family for font in validation_fonts}, key=str.casefold
+        ),
         "config": str(config_path),
     }
     summary_path = workspace / "dataset_summary.json"
@@ -344,6 +415,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     prepare_parser.add_argument("--fonts-dir", type=Path, required=True)
     prepare_parser.add_argument(
+        "--family-split-manifest",
+        type=Path,
+        help="Reuse family assignments created by arabic-font-corpus prepare.",
+    )
+    prepare_parser.add_argument(
         "--workspace",
         type=Path,
         default=Path(".mxfont-data") / "arabic-unicode",
@@ -400,7 +476,16 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        print(json.dumps(prepare_dataset(args.fonts_dir, args.workspace), indent=2))
+        print(
+            json.dumps(
+                prepare_dataset(
+                    args.fonts_dir,
+                    args.workspace,
+                    args.family_split_manifest,
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "train":
         train(args.config)
     elif args.command == "improve":

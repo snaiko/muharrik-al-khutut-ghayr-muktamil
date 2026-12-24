@@ -28,13 +28,16 @@ mxfont = ["torch>=2.0", "torchvision>=0.15", "scipy>=1.10", "scikit-image>=0.21"
 arabic-font = "arabic_font_engine.cli:main"
 arabic-font-api = "arabic_font_engine.api:run_server"
 arabic-mxfont = "arabic_font_engine.mxfont_integration:main"
+arabic-font-corpus = "arabic_font_engine.font_corpus:main"
+arabic-khat2-import = "arabic_font_engine.khat2_import:main"
+arabic-vecglypher-config = "arabic_font_engine.vecglypher_stage:main"
 arabic-cursive-anchor-experiment = "arabic_font_engine.cursive_anchor_experiment:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-arabic_font_engine = ["data/*.ttf", "data/*OFL.txt"]
+arabic_font_engine = ["data/*.ttf", "data/*OFL.txt", "data/*LICENSE.txt", "data/ArabicShaping-14.0.0.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

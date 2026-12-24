@@ -147,6 +147,51 @@ PYTHONPATH=src python -m arabic_font_engine.cli reference-font ./NotoNaskhArabic
 
 الخَيار `--allow-incomplete` مخصص للـfixtures والتجارب فقط؛ البناء الإنتاجي يرفض أي مجموعة ناقصة.
 
+## إعداد مجموعة عربية مشتركة لـVecGlypher وMX-Font
+
+يمكن استيراد أرشيف الخطوط المنشور مع [Khat²](https://github.com/7abushahla/Khat_Squared) محليًا. يبحث المستورد في الأرشيف كله عن ملفات عربية تحمل دليل SIL OFL في بيانات الخط أو ملف ترخيص مرافق، ويزيل النسخ المتطابقة ويحفظ مسار المصدر وبصمته في `source_manifest.jsonl`. يُستثنى ما لا يظهر له دليل الترخيص، وتحتاج التراخيص المركبة مراجعة شروطها الأصلية قبل أي توزيع.
+
+```powershell
+arabic-khat2-import --archive ".mxfont-data\fonts_2K.zip" --output ".mxfont-data\khat2\ofl"
+```
+
+يقرأ `arabic-font-corpus prepare` ملفات TTF/OTF المحلية ويقبل الخطوط التي يظهر ترخيص SIL Open Font License 1.1 في بيانات الخط أو ملف الترخيص المرافق. يحتفظ بسجل المصدر والبصمة والترخيص، ويقسّم حسب اسم عائلة الخط. لا يضيف ملفات الخطوط أو الصور أو الأوزان إلى Git.
+
+يولّد الأشكال السياقية وفق خاصية Unicode `Joining_Type` من ملف `ArabicShaping-14.0.0.txt`: غير المتصل يأخذ المعزول فقط، والمتصل من جهة واحدة يأخذ المعزول والنهائي أو الابتدائي بحسب جهة اتصاله، والثنائي أو المسبّب للوصل يأخذ الأشكال الأربعة. يقتصر المولّد على الحروف المسجلة في جدول الوصل ويستبعد أشكال العرض والتوافق والعلامات الشفافة. اختيار المحرف الرسومي الفعلي يتم عبر HarfBuzz، وتبقى التركيبات واللام-ألف والـGSUB/GPOS والعلامات في كلمات كاملة بحاجة إلى تقييم مستقل.
+
+من مجلد الخطوط المرخّصة والمفهرسة:
+
+```powershell
+arabic-font-corpus prepare `
+  --fonts-dir ".mxfont-data\khat2\ofl" `
+  --output-dir ".mxfont-data\arabic-corpus" `
+  --validation-fraction 0.1 `
+  --num-references 4
+```
+
+ينتج `vectors/train.jsonl` و`vectors/validation.jsonl` بأمثلة صور مرجعية ومسار SVG، مع صور PNG لحروف مرجعية من الخط نفسه وملف `dataset_info.json` لتعريف البيانات. كل هدف محرف عربي واحد يشكّله HarfBuzz بصيغة منفصلة أو ابتدائية أو وسطية أو نهائية. ينتج أيضًا `mxfont_fonts/` و`family_splits.json` كي يستخدم MX-Font الخطوط نفسها والتقسيم العائلي نفسه.
+
+تجهيز مدخل MX-Font بالتقسيم ذاته:
+
+```powershell
+arabic-mxfont prepare `
+  --fonts-dir ".mxfont-data\arabic-corpus\mxfont_fonts" `
+  --workspace ".mxfont-data\arabic-corpus\mxfont-prepared" `
+  --family-split-manifest ".mxfont-data\arabic-corpus\family_splits.json"
+```
+
+هذه البيانات تهيئ أساس الأشكال والمسارات العربية وتعلّم النموذج أخذ مراجع أسلوب من صور؛ لا تجعل الخطوط العامة ممثلةً لتصميم الشخصية. أمثلة المستخدم الفنية تبقى مرحلة ضبط أسلوب لاحقة. VecGlypher يصدر المسارات، وMX-Font يظل مرحلة صور منفصلة، ثم يبني محرك الخط ملفات TTF/OTF ويشكل الكلمات عبر GSUB/GPOS وHarfBuzz.
+
+الأمر لا يبدأ تدريبًا. تدريب MX-Font يحتاج CUDA؛ أما تدريب VecGlypher فيحتاج مستودعه ووزنه وبيئة LLM المناسبة. تُحفظ مخرجات إعداد هذه المجموعة في `.mxfont-data/` المستثنى من Git.
+
+لإنشاء إعداد تجربة VecGlypher باستخدام نموذج بصري محلي وقالب LLaMA-Factory الموافق له
+
+```powershell
+arabic-vecglypher-config --dataset-dir ".mxfont-data\arabic-corpus" --base-model "C:\models\vision-model" --template "gemma3" --model-output ".mxfont-data\vecglypher-run" --config ".mxfont-data\vecglypher.yaml"
+```
+
+يكتب الأمر إعدادًا فقط. بعد تجهيز بيئة VecGlypher وLLaMA-Factory والنموذج البصري، يمكن تشغيله عبر `llamafactory-cli train .mxfont-data\vecglypher.yaml`. اختر قالب النموذج الفعلي، وحدد `--bf16` إذا كان العتاد يدعمه. يتوقف الإعداد افتراضيًا عند 100 خطوة مع LoRA، ويمكن تغييرهما عبر `--max-steps` و`--finetuning-type`. تُعطّل تقارير التدريب الخارجية في الإعداد المولّد.
+
 ## تجربة MX-Font على الخطوط العربية
 
 أُضيف مستودع MX-Font الرسمي كـGit submodule في `vendor/mxfont` عند commit `93f3c88517f7c904f16da6333adb2588dcdf3cce`. رخصة الكود upstream هي MIT. لا يستخدم مسار التدريب وزن `generator.pth` المرفق upstream؛ إذ لا يوجد ترخيص مستقل واضح لذلك الوزن، ويبدأ التدريب من أوزان عشوائية.
